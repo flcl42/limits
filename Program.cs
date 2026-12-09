@@ -7966,39 +7966,10 @@ internal sealed class OpenCodeUsageReader
 
     private OpenCodeGoUsageReadResult ReadGoUsage()
     {
+        IReadOnlyList<(string Token, string Source)> candidates;
         try
         {
-            string apiKey = ReadGoApiKey();
-            using HttpRequestMessage request = new(HttpMethod.Get, GoUsageEndpoint);
-            request.Headers.TryAddWithoutValidation("Authorization", $"Bearer {apiKey}");
-            request.Headers.TryAddWithoutValidation("Accept", "application/json");
-            request.Headers.TryAddWithoutValidation("User-Agent", "limits/1.6.2");
-
-            using HttpResponseMessage response = GoHttpClient.Send(request);
-            if (!response.IsSuccessStatusCode)
-            {
-                throw new HttpRequestException(
-                    $"OpenCode Go usage request failed with HTTP {(int)response.StatusCode}.");
-            }
-
-            string responseBody = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-            return new OpenCodeGoUsageReadResult(ParseGoUsageResponse(responseBody), null);
-        }
-        catch (TaskCanceledException)
-        {
-            return new OpenCodeGoUsageReadResult(null, "OpenCode Go quota request timed out.");
-        }
-        catch (HttpRequestException)
-        {
-            return new OpenCodeGoUsageReadResult(null, "OpenCode Go quota request failed.");
-        }
-        catch (JsonException)
-        {
-            return new OpenCodeGoUsageReadResult(null, "OpenCode Go quota response was invalid.");
-        }
-        catch (InvalidOperationException exception)
-        {
-            return new OpenCodeGoUsageReadResult(null, exception.Message);
+            candidates = ReadGoBearerCandidates();
         }
         catch (IOException)
         {
@@ -8008,21 +7979,132 @@ internal sealed class OpenCodeUsageReader
         {
             return new OpenCodeGoUsageReadResult(null, "OpenCode Go credentials could not be read.");
         }
-        catch (FormatException)
+
+        if (candidates.Count == 0)
         {
-            return new OpenCodeGoUsageReadResult(null, "OpenCode Go quota response was invalid.");
+            return new OpenCodeGoUsageReadResult(null, "OpenCode Go API key was not found.");
+        }
+
+        string? lastError = null;
+        foreach ((string token, string source) in candidates)
+        {
+            try
+            {
+                using HttpRequestMessage request = new(HttpMethod.Get, GoUsageEndpoint);
+                request.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
+                request.Headers.TryAddWithoutValidation("Accept", "application/json");
+                request.Headers.TryAddWithoutValidation("User-Agent", "limits/1.6.2");
+
+                using HttpResponseMessage response = GoHttpClient.Send(request);
+                if (!response.IsSuccessStatusCode)
+                {
+                    lastError = BuildGoHttpError((int)response.StatusCode, ReadResponseBody(response), source);
+                    continue;
+                }
+
+                string responseBody = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                return new OpenCodeGoUsageReadResult(ParseGoUsageResponse(responseBody), null);
+            }
+            catch (TaskCanceledException)
+            {
+                lastError = "OpenCode Go quota request timed out.";
+            }
+            catch (HttpRequestException)
+            {
+                lastError = "OpenCode Go quota request failed.";
+            }
+            catch (JsonException)
+            {
+                return new OpenCodeGoUsageReadResult(null, "OpenCode Go quota response was invalid.");
+            }
+            catch (FormatException)
+            {
+                return new OpenCodeGoUsageReadResult(null, "OpenCode Go quota response was invalid.");
+            }
+            catch (InvalidOperationException exception)
+            {
+                return new OpenCodeGoUsageReadResult(null, exception.Message);
+            }
+            catch (Exception)
+            {
+                lastError = "OpenCode Go quota is unavailable.";
+            }
+        }
+
+        return new OpenCodeGoUsageReadResult(null, lastError ?? "OpenCode Go quota is unavailable.");
+    }
+
+    private static string ReadResponseBody(HttpResponseMessage response)
+    {
+        try
+        {
+            return response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
         }
         catch (Exception)
         {
-            return new OpenCodeGoUsageReadResult(null, "OpenCode Go quota is unavailable.");
+            return string.Empty;
         }
     }
 
-    private string ReadGoApiKey()
+    private static string BuildGoHttpError(int statusCode, string responseBody, string source)
     {
-        // OpenCode v2 no longer keeps credentials in <data>/auth.json; they
-        // live in the service credential store. Keep the legacy file as a
-        // fallback, then read the key via `opencode auth export`.
+        string serverCode = string.Empty;
+        string serverMessage = string.Empty;
+        if (!string.IsNullOrWhiteSpace(responseBody))
+        {
+            try
+            {
+                using JsonDocument document = JsonDocument.Parse(responseBody);
+                if (document.RootElement.ValueKind == JsonValueKind.Object &&
+                    document.RootElement.TryGetProperty("error", out JsonElement error) &&
+                    error.ValueKind == JsonValueKind.Object)
+                {
+                    if (error.TryGetProperty("code", out JsonElement codeElement) &&
+                        codeElement.ValueKind == JsonValueKind.String)
+                    {
+                        serverCode = codeElement.GetString() ?? string.Empty;
+                    }
+
+                    if (error.TryGetProperty("message", out JsonElement messageElement) &&
+                        messageElement.ValueKind == JsonValueKind.String)
+                    {
+                        serverMessage = messageElement.GetString() ?? string.Empty;
+                    }
+                }
+            }
+            catch (JsonException)
+            {
+            }
+        }
+
+        if (statusCode == 401 && string.Equals(serverCode, "api_key_expired", StringComparison.OrdinalIgnoreCase))
+        {
+            return "OpenCode Go API key expired. Create a new API key in OpenCode Console " +
+                   "and replace it (signing in again will not renew it).";
+        }
+
+        if (!string.IsNullOrWhiteSpace(serverCode))
+        {
+            return $"OpenCode Go quota request failed: HTTP {statusCode} {serverCode} ({source}).";
+        }
+
+        if (!string.IsNullOrWhiteSpace(serverMessage) && serverMessage.Length <= 200)
+        {
+            return $"OpenCode Go quota request failed: HTTP {statusCode}: {serverMessage}";
+        }
+
+        return $"OpenCode Go quota request failed: HTTP {statusCode} ({source}).";
+    }
+
+    private IReadOnlyList<(string Token, string Source)> ReadGoBearerCandidates()
+    {
+        List<(string Token, string Source)> candidates = [];
+
+        // Legacy file first (fast, no subprocess), then the credential store via
+        // `opencode auth export`. The export carries both the `opencode-go` API
+        // key and the `opencode` OAuth login; the OAuth access token is accepted
+        // by the same Go usage endpoint and keeps working after the API key
+        // expires (the server answers 401 api_key_expired for stale keys).
         if (File.Exists(AuthPath))
         {
             try
@@ -8040,7 +8122,7 @@ internal sealed class OpenCodeUsageReader
                     keyElement.ValueKind == JsonValueKind.String &&
                     !string.IsNullOrWhiteSpace(keyElement.GetString()))
                 {
-                    return keyElement.GetString()!;
+                    candidates.Add((keyElement.GetString()!, $"legacy {AuthPath}"));
                 }
             }
             catch (Exception exception) when (exception is
@@ -8052,13 +8134,91 @@ internal sealed class OpenCodeUsageReader
             }
         }
 
-        string? exportedKey = ReadExportedApiKey("opencode-go");
-        if (!string.IsNullOrWhiteSpace(exportedKey))
+        (string? exportedGoKey, string? oauthAccess) = ReadExportedGoCredentials();
+        if (!string.IsNullOrWhiteSpace(exportedGoKey))
         {
-            return exportedKey;
+            candidates.Add((exportedGoKey, "opencode auth export (opencode-go)"));
         }
 
-        throw new InvalidOperationException("OpenCode Go API key was not found.");
+        if (!string.IsNullOrWhiteSpace(oauthAccess))
+        {
+            candidates.Add((oauthAccess, "opencode auth export (OAuth login)"));
+        }
+
+        return candidates
+            .GroupBy(candidate => candidate.Token, StringComparer.Ordinal)
+            .Select(group => group.First())
+            .ToList();
+    }
+
+    private static (string? GoKey, string? OAuthAccess) ReadExportedGoCredentials()
+    {
+        string? executablePath = ResolveOpenCodeExecutable();
+        if (string.IsNullOrWhiteSpace(executablePath))
+        {
+            return (null, null);
+        }
+
+        string output;
+        try
+        {
+            output = RunOpenCodeCommand(executablePath, ["auth", "export"]);
+        }
+        catch (Exception)
+        {
+            return (null, null);
+        }
+
+        string? goKey = null;
+        string? oauthAccess = null;
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(output);
+            if (document.RootElement.ValueKind != JsonValueKind.Array)
+            {
+                return (null, null);
+            }
+
+            foreach (JsonElement entry in document.RootElement.EnumerateArray())
+            {
+                if (entry.ValueKind != JsonValueKind.Object ||
+                    !entry.TryGetProperty("integrationID", out JsonElement idElement) ||
+                    idElement.ValueKind != JsonValueKind.String)
+                {
+                    continue;
+                }
+
+                string? integrationId = idElement.GetString();
+                if (!entry.TryGetProperty("value", out JsonElement valueElement) ||
+                    valueElement.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                if (string.Equals(integrationId, "opencode-go", StringComparison.OrdinalIgnoreCase) &&
+                    valueElement.TryGetProperty("key", out JsonElement keyElement) &&
+                    keyElement.ValueKind == JsonValueKind.String &&
+                    !string.IsNullOrWhiteSpace(keyElement.GetString()))
+                {
+                    goKey ??= keyElement.GetString();
+                    continue;
+                }
+
+                if (string.Equals(integrationId, "opencode", StringComparison.OrdinalIgnoreCase) &&
+                    valueElement.TryGetProperty("access", out JsonElement accessElement) &&
+                    accessElement.ValueKind == JsonValueKind.String &&
+                    !string.IsNullOrWhiteSpace(accessElement.GetString()))
+                {
+                    oauthAccess ??= accessElement.GetString();
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            return (null, null);
+        }
+
+        return (goKey, oauthAccess);
     }
 
     internal static string? ReadExportedApiKey(string integrationId)

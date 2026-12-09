@@ -119,10 +119,14 @@ resolved from `OPENCODE_BIN`, `PATH`, or the npm global install
 (`@opencode/cli`). The `opencode db` subcommand was removed in OpenCode v2, so
 it is no longer used. When `%USERPROFILE%\.local\share\opencode\auth.json`
 contains an `opencode-go` API key, the app also reads OpenCode Go's official
-usage endpoint (`GET https://opencode.ai/zen/go/v1/usage`). The key is read from the
-legacy `%USERPROFILE%\.local\share\opencode\auth.json` when present, otherwise
-from `opencode auth export` (OpenCode v2 keeps credentials in its service
-credential store). Go provides a
+usage endpoint (`GET https://opencode.ai/zen/go/v1/usage`). The bearer token is
+tried in order: the legacy `%USERPROFILE%\.local\share\opencode\auth.json`
+`opencode-go` key when present, then `opencode auth export` (OpenCode v2 keeps
+credentials in its service credential store) — first its `opencode-go` API key,
+then the `opencode` OAuth login's access token, which the same Go endpoint
+accepts. The OAuth fallback keeps the quota working after the API key expires
+(the endpoint answers 401 `api_key_expired` for stale keys; signing in again
+does not renew them, a new key must be created in OpenCode Console). Go provides a
 rolling 5-hour quota, a weekly quota, and a monthly quota; it does not provide
 a daily quota. These are exposed under
 `openCode.go.rolling`, `openCode.go.weekly`, and `openCode.go.monthly`, each with
